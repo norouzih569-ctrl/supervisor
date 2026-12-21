@@ -1,0 +1,15 @@
+{
+  "name": "urgent-cases",
+  "version": "1.0.0",
+  "private": true,
+  "description": "اپ اندروید پیگیری کیس‌های اضطراری CRM",
+  "scripts": {
+    "sync": "cap sync android",
+    "serve": "npx http-server www -p 8080 -c-1"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/cli": "^6.2.0",
+    "@capacitor/core": "^6.2.0"
+  }
+}
