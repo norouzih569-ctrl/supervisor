@@ -1,0 +1,599 @@
+'use strict';
+/* ---------- helpers ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } }
+};
+const toEn = s => String(s || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+const fmtDate = v => { if (!v) return ''; const d = new Date(v); return isNaN(d) ? String(v) : d.toLocaleDateString('fa-IR') + ' ' + d.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }); };
+function toast(t) { const el = $('#toast'); el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 2200); }
+
+/* ---------- config ---------- */
+const DEFAULT_CFG = {
+  demo: false,
+  baseUrl: 'https://crm.baridsoft.ir/Main', apiPath: '/api/data/v9.1', entitySet: 'incidents',
+  authType: 'webview', user: '', pass: '', token: '',
+  source: 'view', viewName: 'همه موارد سوپروایزر',
+  filter: 'statecode eq 0',          // فیلتر OData (برای روش «فیلتر»)
+  priorityField: 'prioritycode', priorityLabel: 'اضطراری', priorityValue: '',
+  numberIsText: true, top: 300,
+  fields: {
+    number: 'brd_number', org: '_customerid_value', subject: 'title',
+    status: 'statuscode', assignee: 'brd_assignto', modified: 'modifiedon',
+    version: '_brd_version_value', sprint: 'brd_tfssprint', patchReq: 'brd_requestpatch', delivery: '_brd_deliverytime_value'
+  }
+};
+const FIELD_LABELS = {
+  number: 'شماره کیس', org: 'سازمان (مشتری)', subject: 'موضوع', status: 'وضعیت (Status Reason)',
+  assignee: 'ارجاع‌شده به (Assignee)', modified: 'آخرین تغییر', version: 'نسخه مرکز', sprint: 'TFS Sprint',
+  patchReq: 'Patch Request', delivery: 'Delivery Time'
+};
+let cfg = Object.assign({}, DEFAULT_CFG, LS.get('cfg2', {}));
+cfg.fields = Object.assign({}, DEFAULT_CFG.fields, cfg.fields || {});
+
+/* ---------- state ---------- */
+const PATCH_OPTS = ['', 'نیاز به پچ ندارد', 'پچ درخواست شده', 'پچ تحویل شد', 'در نسخه بعدی رفع می‌شود'];
+let cache = LS.get('cache', { at: null, items: [] });        // کیس‌های اضطراری آخرین همگام‌سازی
+let watch = LS.get('watch', {});                              // کیس‌های ردیابی‌شده: number -> item
+let local = LS.get('local', {});                              // یادداشت/پچ محلی: number -> {note, patch}
+let state = { tab: 'all', status: '', assignee: '', sort: 'mod', urgentOnly: false, q: '', busy: false, lookup: null, err: '' };
+
+/* ---------- demo data ---------- */
+function demoItems() {
+  const now = Date.now(), h = 3600e3;
+  const mk = (n, org, sub, st, as, ver, sp, pr, dl, ago) => ({
+    number: String(n), org, subject: sub, status: st, assignee: as, version: ver, sprint: sp,
+    patchReq: pr, delivery: dl, modified: new Date(now - ago * h).toISOString(), priority: 'اضطراری', id: 'demo' + n
+  });
+  return [
+    mk(305852, 'سازمان نمونه ۱', 'خطا در ارسال نامه از کارتابل پس از ارتقا', 'Request to sprint plan', 'Product Owner', '11.12.0724', 'Sprint 142', 'Yes', '1405/09/30', 5),
+    mk(305610, 'شرکت نمونه ۲', 'عدم نمایش فرم‌های اداری در مرورگر', 'در حال بررسی', 'Helpdesk Pargar', '11.11.0612', '', 'No', '', 26),
+    mk(305344, 'سازمان نمونه ۳', 'کندی شدید در دریافت نامه‌های وارده', 'Waiting for patch', 'Product Owner', '11.12.0724', 'Sprint 141', 'Yes', '1405/09/25', 70),
+    mk(304991, 'بانک نمونه ۴', 'خطای امضای دیجیتال هنگام ارجاع', 'Planning', 'Planning', '11.10.0501', 'Sprint 143', 'Yes', '1405/10/10', 120),
+    mk(304877, 'سازمان نمونه ۵', 'گزارش ارتباطات سازمانی خالی برمی‌گردد', 'پاسخ به مشتری', 'Customer', '11.12.0724', '', 'No', '', 200),
+  ];
+}
+
+/* ---------- CRM access ---------- */
+const FV = '@OData.Community.Display.V1.FormattedValue';
+function headers() {
+  const h = { 'Accept': 'application/json', 'OData-MaxVersion': '4.0', 'OData-Version': '4.0', 'Prefer': 'odata.include-annotations="OData.Community.Display.V1.FormattedValue"' };
+  if (cfg.authType === 'basic' && cfg.user) h['Authorization'] = 'Basic ' + btoa(unescape(encodeURIComponent(cfg.user + ':' + cfg.pass)));
+  if (cfg.authType === 'bearer' && cfg.token) h['Authorization'] = 'Bearer ' + cfg.token.replace(/^Bearer\s+/i, '');
+  return h;
+}
+const root = () => cfg.baseUrl.replace(/\/+$/, '') + cfg.apiPath.replace(/\/+$/, '') + '/' + cfg.entitySet;
+const pick = (r, f) => { if (!f) return ''; const v = r[f + FV] ?? r[f]; return v == null ? '' : v; };
+function normalize(r) {
+  const f = cfg.fields;
+  return {
+    id: r.incidentid || '',
+    number: String(pick(r, f.number)), org: pick(r, f.org), subject: pick(r, f.subject),
+    status: pick(r, f.status), statusRaw: r[f.status], stateRaw: r.statecode, assignee: pick(r, f.assignee), assigneeRaw: r[f.assignee], modified: r[f.modified] || '',
+    version: pick(r, f.version), sprint: pick(r, f.sprint), patchReq: pick(r, f.patchReq), delivery: pick(r, f.delivery),
+    priority: pick(r, cfg.priorityField), priorityRaw: r[cfg.priorityField]
+  };
+}
+function selectList() {
+  const s = new Set(['incidentid', 'statecode', ...Object.values(cfg.fields), cfg.priorityField].filter(Boolean));
+  return [...s].join(',');
+}
+function getPlugin(name) {
+  const C = window.Capacitor; if (!C) return null;
+  try {
+    if (C.Plugins && C.Plugins[name]) return C.Plugins[name];
+    if (C.registerPlugin) return C.registerPlugin(name);
+  } catch (e) { }
+  return null;
+}
+function capInfo() {
+  const C = window.Capacitor;
+  if (!C) return 'Capacitor نیست';
+  let names = ''; try { names = Object.keys(C.Plugins || {}).join(','); } catch (e) { }
+  return 'platform=' + (C.getPlatform ? C.getPlatform() : '?') + ' plugins=[' + names + ']';
+}
+const baseApi = () => cfg.baseUrl.replace(/\/+$/, '') + cfg.apiPath.replace(/\/+$/, '');
+function reqHeaders(method) {
+  const h = headers();
+  h['Prefer'] = 'odata.maxpagesize=500, odata.include-annotations="OData.Community.Display.V1.FormattedValue"';
+  if (method !== 'GET') { h['Content-Type'] = 'application/json; charset=utf-8'; }
+  if (method === 'PATCH') h['If-Match'] = '*';
+  return h;
+}
+async function crm(method, url, body) {
+  if (cfg.authType === 'webview') {
+    const P = getPlugin('CrmHttp');
+    if (!P) throw new Error('بخش ورود ویندوزی در اپ پیدا نشد. ' + capInfo());
+    const h = reqHeaders(method); delete h['Authorization'];
+    let r;
+    try {
+      r = await P.request({ warmUrl: baseApi() + '/WhoAmI', method, url, body: body ? JSON.stringify(body) : null, headers: h, user: cfg.user, pass: cfg.pass, allowBadSsl: !!cfg.allowBadSsl });
+    } catch (e) { throw new Error('خطای بخش ورود ویندوزی: ' + (e.message || e) + ' | ' + capInfo()); }
+    return { status: r.status, text: String(r.body || ''), entity: r.entity || '' };
+  }
+  const res = await fetch(url, { method, headers: reqHeaders(method), body: body ? JSON.stringify(body) : undefined });
+  const text = typeof res.text === 'function' ? await res.text() : JSON.stringify(res.data);
+  return { status: res.status, text, entity: (res.headers && res.headers.get && res.headers.get('OData-EntityId')) || '' };
+}
+function errText(r) {
+  if (r.status === 401) return 'نام کاربری یا رمز اشتباه است (401)';
+  let m = r.text.slice(0, 200);
+  try { const j = JSON.parse(r.text); if (j.error && j.error.message) m = j.error.message; } catch (e) { }
+  return 'HTTP ' + r.status + ' — ' + m;
+}
+async function odata(url) {
+  const r = await crm('GET', url);
+  if (r.status === 0 || r.status >= 400) throw new Error(errText(r));
+  try { return JSON.parse(r.text); } catch (e) { throw new Error('پاسخ JSON نبود: ' + r.text.slice(0, 120)); }
+}
+async function write(method, url, body) {
+  const r = await crm(method, url, body);
+  if (r.status === 0 || r.status >= 400) throw new Error(errText(r));
+  return r;
+}
+function setProgress(t) { $('#meta').textContent = t; }
+async function findView(name) {
+  const q = name.replace(/'/g, "''");
+  for (const [set, key, type] of [['savedqueries', 'savedqueryid', 'savedQuery'], ['userqueries', 'userqueryid', 'userQuery']]) {
+    let j;
+    try { j = await odata(`${baseApi()}/${set}?$select=${key},name&$filter=${encodeURIComponent(`contains(name,'${q}') and returnedtypecode eq 'incident'`)}`); }
+    catch (e) { continue; }
+    const v = j.value || [];
+    const hit = v.find(x => x.name === name) || v[0];
+    if (hit) return { id: hit[key], type, name: hit.name };
+  }
+  throw new Error('ویوی «' + name + '» پیدا نشد. نام ویو را در تنظیمات بررسی کنید.');
+}
+async function fetchView() {
+  if (!cfg._view || cfg._view.q !== cfg.viewName) { cfg._view = Object.assign(await findView(cfg.viewName), { q: cfg.viewName }); LS.set('cfg2', cfg); }
+  let url = `${root()}?${cfg._view.type}=${cfg._view.id}`;
+  const ids = []; let pages = 0;
+  setProgress('در حال دریافت فهرست ویو...');
+  while (url && pages++ < 20) {
+    const j = await odata(url);
+    (j.value || []).forEach(r => r.incidentid && ids.push(r.incidentid));
+    url = j['@odata.nextLink'];
+  }
+  const chunks = []; for (let k = 0; k < ids.length; k += 15) chunks.push(ids.slice(k, k + 15));
+  const out = []; let done = 0;
+  const worker = async () => {
+    while (chunks.length) {
+      const c = chunks.shift();
+      const f = c.map(x => `incidentid eq ${x}`).join(' or ');
+      const j = await odata(`${root()}?$select=${selectList()}&$filter=${encodeURIComponent(f)}`);
+      (j.value || []).forEach(r => out.push(normalize(r)));
+      done += c.length; setProgress(`دریافت اطلاعات کیس‌ها ${done}/${ids.length}`);
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return out;
+}
+async function fetchFilter() {
+  let url = `${root()}?$select=${selectList()}` + (cfg.fields.modified ? `&$orderby=${cfg.fields.modified} desc` : '') + (cfg.filter ? `&$filter=${encodeURIComponent(cfg.filter)}` : '');
+  const out = []; let pages = 0;
+  while (url && pages++ < 10) {
+    const j = await odata(url);
+    (j.value || []).forEach(r => out.push(normalize(r)));
+    url = j['@odata.nextLink']; setProgress('دریافت کیس‌ها... ' + out.length);
+  }
+  return out;
+}
+const fetchAll = () => cfg.source === 'view' ? fetchView() : fetchFilter();
+async function fetchByNumber(n) {
+  const q = cfg.numberIsText ? `${cfg.fields.number} eq '${n.replace(/'/g, "''")}'` : `${cfg.fields.number} eq ${n}`;
+  const j = await odata(`${root()}?$select=${selectList()}&$top=5&$filter=${encodeURIComponent(q)}`);
+  return (j.value || []).map(normalize);
+}
+
+/* ---------- sync ---------- */
+function detectChanges(list) {
+  list.forEach(i => {
+    const l = local[i.number] || (local[i.number] = {});
+    if (l.lastStatus !== undefined && l.lastStatus !== i.status) l.changed = { from: l.lastStatus, to: i.status, at: new Date().toISOString() };
+    l.lastStatus = i.status;
+  });
+}
+async function sync(manual) {
+  if (state.busy) return;
+  state.busy = true; state.err = ''; render();
+  try {
+    let items;
+    if (cfg.demo) { await new Promise(r => setTimeout(r, 400)); items = demoItems(); }
+    else {
+      if (!cfg.baseUrl) throw new Error('ابتدا آدرس CRM را در تنظیمات وارد کنید.');
+      items = await fetchAll();
+    }
+    cache = { at: new Date().toISOString(), items, view: cfg.source === 'view' ? cfg.viewName : '' }; LS.set('cache', cache);
+    const byNum = {}; items.forEach(i => byNum[i.number] = i);
+    if (!cfg.demo) for (const n of Object.keys(watch)) {
+      if (byNum[n]) { watch[n] = byNum[n]; continue; }
+      try { const r = await fetchByNumber(n); if (r[0]) watch[n] = r[0]; } catch (e) { /* ignore */ }
+    }
+    LS.set('watch', watch);
+    detectChanges(items.concat(Object.values(watch))); LS.set('local', local);
+    if (manual) toast('بروزرسانی شد — ' + items.length + ' کیس');
+  } catch (e) { state.err = 'اتصال برقرار نشد: ' + e.message + (cache.at ? ' (نمایش آخرین داده ذخیره‌شده)' : ''); }
+  state.busy = false; render();
+}
+
+/* ---------- rendering ---------- */
+const isUrgent = i => cfg.priorityValue !== '' ? String(i.priorityRaw) === String(cfg.priorityValue) : !!(cfg.priorityLabel && String(i.priority).includes(cfg.priorityLabel));
+function match(i, q) { if (!q) return true; q = toEn(q).toLowerCase(); return [i.number, i.org, i.subject, i.status, i.assignee, i.version, (local[i.number] || {}).note].join(' ').toLowerCase().includes(q); }
+const SORTS = {
+  mod: ['آخرین تغییر', (a, b) => new Date(b.modified) - new Date(a.modified)],
+  num: ['شماره کیس', (a, b) => Number(b.number) - Number(a.number)],
+  org: ['سازمان', (a, b) => String(a.org).localeCompare(String(b.org), 'fa')],
+  assign: ['ارجاع', (a, b) => String(a.assignee).localeCompare(String(b.assignee), 'fa')],
+};
+function fillSel(sel, label, vals, cur) {
+  sel.innerHTML = `<option value="">${label}: همه</option>` + vals.map(v => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(v)}</option>`).join('');
+}
+function render() {
+  $('#btnSync').classList.toggle('spin', state.busy);
+  $('#cAll').textContent = cache.items.length ? `(${cache.items.length})` : '';
+  $('#cWatch').textContent = Object.keys(watch).length ? `(${Object.keys(watch).length})` : '';
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === state.tab));
+  const base = state.tab === 'all' ? cache.items : Object.values(watch);
+  const uniq = k => [...new Set(base.map(i => i[k]).filter(Boolean))].sort((a, b) => String(a).localeCompare(String(b), 'fa'));
+  fillSel($('#fAssign'), 'ارجاع', uniq('assignee'), state.assignee);
+  fillSel($('#fStatus'), 'وضعیت', uniq('status'), state.status);
+  $('#fSort').innerHTML = Object.keys(SORTS).map(k => `<option value="${k}" ${state.sort === k ? 'selected' : ''}>ترتیب: ${SORTS[k][0]}</option>`).join('');
+  $('#fUrgent').classList.toggle('on', state.urgentOnly);
+  $('#btnView').textContent = '📋 ویو: ' + (cfg.source === 'view' ? cfg.viewName : 'فیلتر OData') + '  ▾';
+  const list = base.filter(i => (!state.assignee || i.assignee === state.assignee) && (!state.status || i.status === state.status) && (!state.urgentOnly || isUrgent(i)) && match(i, state.q));
+  list.sort(SORTS[state.sort][1]);
+  list.sort((a, b) => (watch[b.number] ? 1 : 0) - (watch[a.number] ? 1 : 0));
+  if (!state.busy || !$('#meta').textContent.match(/دریافت/)) $('#meta').textContent = (cfg.demo ? '⚠ حالت دمو (داده نمونه) · ' : '') + (cache.at ? 'آخرین بروزرسانی: ' + fmtDate(cache.at) + ' · نمایش ' + list.length + ' از ' + base.length : 'هنوز همگام‌سازی نشده');
+  let html = '';
+  if (state.err) html += `<div class="card" style="border-right-color:#999;color:#8a1c14">${esc(state.err)}</div>`;
+  html += list.map(card).join('');
+  const qn = toEn(state.q).trim();
+  if (!list.length && !state.err) html += `<div class="empty">${base.length ? 'موردی پیدا نشد.' : (state.tab === 'all' ? 'کیسی نیست. بروزرسانی (⟳) را بزنید.' : 'کیس سنجاق‌شده‌ای نیست. هر کیس را باز کنید و «سنجاق کردن» را بزنید.')}</div>`;
+  if (/^\d{3,}$/.test(qn) && !cfg.demo) html += `<div class="empty">این شماره در لیست نیست.<br><button class="btn" id="btnLookup">جستجوی ${esc(qn)} در CRM</button></div>`;
+  $('#list').innerHTML = html;
+}
+const COLORS = { red: '#b3261e', blue: '#1f5fa8', green: '#1b7a43', orange: '#c26a00', purple: '#7b3fa0', gray: '#6d6764' };
+const PRESETS = ['در حال پیگیری', 'منتظر پاسخ تولید', 'به مدیر اطلاع دادم', 'منتظر مشتری', 'پچ تحویل شد', 'تمام شد'];
+const nextReminder = l => (l.reminders || []).filter(r => new Date(r.at) > Date.now()).sort((a, b) => new Date(a.at) - new Date(b.at))[0];
+function card(i) {
+  const l = local[i.number] || {};
+  const col = COLORS[l.color] || (isUrgent(i) ? COLORS.red : '#9a928d');
+  const r = nextReminder(l);
+  return `<div class="card" data-n="${esc(i.number)}" style="border-right-color:${col}">
+    <div class="row1"><span class="num">${watch[i.number] ? '📌 ' : ''}${esc(i.number)}</span><span class="chip st">${esc(i.status || '—')}</span></div>
+    <div class="org">${esc(i.org)}</div>
+    <div class="sub">${esc(i.subject)}</div>
+    <div class="tags">
+      ${isUrgent(i) ? '<span class="chip st">🔴 اضطراری</span>' : ''}
+      ${l.myStatus ? `<span class="chip" style="background:${col};color:#fff">${esc(l.myStatus)}</span>` : ''}
+      ${r ? `<span class="chip">🔔 ${esc(fmtDate(r.at))}</span>` : ''}
+      ${i.assignee ? `<span class="chip">ارجاع: ${esc(i.assignee)}</span>` : ''}
+      ${i.version ? `<span class="chip">نسخه ${esc(i.version)}</span>` : ''}
+      ${i.sprint ? `<span class="chip">${esc(i.sprint)}</span>` : ''}
+      ${l.patch ? `<span class="chip">${esc(l.patch)}</span>` : (i.patchReq ? `<span class="chip">پچ: ${esc(i.patchReq)}</span>` : '')}
+    </div>
+    ${l.changed ? `<div class="chg">⚠ وضعیت در CRM تغییر کرد: ${esc(l.changed.from)} ← ${esc(l.changed.to)}</div>` : ''}
+    ${l.note ? `<div class="note">${esc(l.note)}</div>` : ''}
+  </div>`;
+}
+function find(n) { return cache.items.find(i => i.number === n) || watch[n] || (state.lookup || []).find(i => i.number === n); }
+
+/* ---------- detail sheet ---------- */
+function summary(i) {
+  const l = local[i.number] || {};
+  return [`کیس ${i.number} — ${i.org}`, `موضوع: ${i.subject}`, `وضعیت: ${i.status}${i.assignee ? ' (ارجاع به ' + i.assignee + ')' : ''}`,
+  i.version ? `نسخه مرکز: ${i.version}` : '', i.sprint ? `TFS Sprint: ${i.sprint}` : '',
+  (l.patch || i.patchReq) ? `پچ: ${l.patch || i.patchReq}${i.delivery ? ' — زمان تحویل: ' + i.delivery : ''}` : '', l.note ? `یادداشت: ${l.note}` : ''].filter(Boolean).join('\n');
+}
+const notif = () => getPlugin('LocalNotifications');
+const toLocalInput = d => { const p = x => String(x).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
+const STATUS = [[1, 'In Progress'], [172100010, 'Request To Plan Sprint'], [172100018, 'Sprint Planning'], [172100004, 'Planned'], [172100005, 'Out of Planning'], [172100006, 'Done'], [172100000, 'Submit'], [172100001, 'Waiting for Customer'], [172100002, 'Checking in Presence Services'], [172100003, 'Suspended'], [172100007, 'MoreInfo'], [172100008, 'Technical feasibility'], [172100009, 'Develop Reject'], [2, 'On Hold'], [3, 'Waiting for Details'], [4, 'Researching']];
+const ASSIGN = [[100000014, 'Supervisor'], [100000001, 'ProductOwner'], [100000000, 'Helpdesk Pargar'], [100000005, 'Technical Support'], [100000006, 'Helpdesk BPMS'], [100000011, 'Helpdesk HR'], [100000012, 'Helpdesk Finance'], [100000013, 'Helpdesk EOrg'], [100000002, 'Database'], [100000003, 'Sale'], [100000004, 'Software Service'], [100000007, 'Project Manager'], [100000008, 'Customer'], [100000009, 'Planning'], [100000010, 'Convert'], [100000015, 'Resitent'], [100000016, 'SupervisorTech'], [100000017, 'Manager']];
+const TEXTF = { brd_scenario: 'سناریو', description: 'شرح', brd_note: 'یادداشت کیس (فیلد)', brd_resolution: 'راه‌حل', brd_developeropinion: 'نظر توسعه‌دهنده', brd_agentanalysis: 'تحلیل ایجنت' };
+const INFOF = {
+  brd_tfssprint: 'TFS Sprint', brd_tfsnumber: 'شماره TFS', brd_tfsstate: 'وضعیت TFS', brd_tfslink: 'لینک TFS', brd_tfseffort: 'Effort', _brd_version_value: 'نسخه مرکز',
+  _brd_doneversion_value: 'نسخه رفع', brd_goalversion: 'نسخه هدف', _brd_deliverytime_value: 'Delivery Time', _brd_releasetime_value: 'Release Time', brd_requestpatch: 'Patch Request',
+  brd_currentstatusreason: 'دلیل وضعیت فعلی', _brd_workingon_value: 'Working on', _ownerid_value: 'مالک', _brd_account_value: 'اکانت', _brd_pargarmodule_value: 'ماژول پرگار',
+  _brd_project_value: 'پروژه', brd_phase: 'فاز', severitycode: 'شدت', brd_developmentteam: 'تیم توسعه', brd_plandate: 'تاریخ برنامه‌ریزی', brd_plannedstartdate: 'شروع برنامه',
+  brd_plannedenddate: 'پایان برنامه', brd_donedate: 'تاریخ انجام', brd_versiondeliverydate: 'تاریخ تحویل نسخه', brd_duedate: 'مهلت', createdon: 'ایجاد', brd_laststatuschange: 'آخرین تغییر وضعیت'
+};
+const NOISE = /(_state|_date)$|^@|versionnumber|timezone|utcconversion|importsequence|entityimage|exchangerate|etag|processid|stageid|traversedpath|old$/;
+const rawv = (r, k) => { const v = r[k + FV] ?? r[k]; return v == null ? '' : v; };
+const showv = (r, k) => /^\d{4}-\d\d-\d\dT/.test(String(r[k] || '')) ? fmtDate(r[k]) : String(rawv(r, k));
+const stripTags = t => String(t || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+function ask(msg) {
+  return new Promise(res => {
+    $('#dlgMsg').textContent = msg; $('#dlg').hidden = false;
+    const done = v => { $('#dlg').hidden = true; res(v); };
+    $('#dlgYes').onclick = () => done(true); $('#dlgNo').onclick = () => done(false);
+  });
+}
+function openSheet(n) {
+  const i = find(n); if (!i) return;
+  const l = local[n] || {};
+  const chg = l.changed;
+  if (chg) { delete local[n].changed; LS.set('local', local); render(); }
+  $('#sheetBody').innerHTML = `<div class="row1"><h2>کیس ${esc(n)}</h2><button class="icon x" id="bX" aria-label="بستن">✕</button></div>
+    ${chg ? `<div class="chg">⚠ وضعیت در CRM تغییر کرد: ${esc(chg.from)} ← ${esc(chg.to)}</div>` : ''}
+    <dl id="dlMain"></dl>
+    <div class="sect">تغییر ارجاع (Assign To)</div>
+    <div class="grid2"><select id="aSel"></select><button class="btn" id="aGo">تغییر ارجاع</button></div>
+    <div class="sect">تغییر وضعیت (Status Reason)</div>
+    <div class="grid2"><select id="sSel"></select><button class="btn" id="sGo">تغییر وضعیت</button></div>
+    <div id="sHint" class="hint"></div>
+    <div id="crmBox"><div class="hint">در حال دریافت جزئیات از CRM…</div></div>
+    <div class="sect">یادداشت‌های CRM</div><div id="notesBox"><div class="hint">…</div></div>
+    <textarea id="nTxt" placeholder="متن یادداشت جدید برای این کیس"></textarea>
+    <div class="btns"><button class="btn sec" id="nAdd">ثبت یادداشت در CRM</button></div>
+    <div class="sect">پست‌های تایم‌لاین</div><div id="postsBox"><div class="hint">…</div></div>
+    <textarea id="pTxt" placeholder="متن پست جدید روی کیس"></textarea>
+    <div class="btns"><button class="btn sec" id="pAdd">ثبت پست در CRM</button></div>
+    <div class="sect">پیگیری شخصی من (فقط روی گوشی)</div>
+    <label>وضعیت من</label>
+    <input id="fMy" list="presets" value="${esc(l.myStatus || '')}" placeholder="انتخاب کنید یا خودتان بنویسید"><datalist id="presets">${PRESETS.map(p => `<option value="${esc(p)}">`).join('')}</datalist>
+    <label>رنگ کارت</label>
+    <div class="sws">${Object.keys(COLORS).map(k => `<button class="sw ${(l.color || '') === k ? 'on' : ''}" data-c="${k}" style="background:${COLORS[k]}" aria-label="${k}"></button>`).join('')}</div>
+    <label>وضعیت پچ</label>
+    <select id="fPatch">${PATCH_OPTS.map(o => `<option ${o === (l.patch || '') ? 'selected' : ''} value="${esc(o)}">${o || '— انتخاب نشده —'}</option>`).join('')}</select>
+    <label>یادداشت من</label><textarea id="fNote" placeholder="مثلاً: به مدیر گفتم تا پنجشنبه پچ می‌رسد">${esc(l.note || '')}</textarea>
+    <div class="sect">یادآوری</div>
+    <div id="remList"></div>
+    <div class="quick"><button data-q="1h">۱ ساعت دیگر</button><button data-q="3h">۳ ساعت دیگر</button><button data-q="t9">فردا ۹ صبح</button><button data-q="t14">فردا ۲ بعدازظهر</button></div>
+    <div class="grid2"><div><label>زمان</label><input type="datetime-local" id="rAt"></div><div><label>متن</label><input id="rTxt" placeholder="پیگیری کیس ${esc(n)}"></div></div>
+    <div class="btns"><button class="btn sec" id="rAdd">+ افزودن یادآوری</button></div>
+    <div class="btns">
+      <button class="btn" id="bCopy">کپی خلاصه وضعیت</button>
+      <button class="btn sec" id="bWatch"></button>
+      <button class="btn sec" id="bClose">بستن</button>
+    </div>`;
+  $('#sheet').hidden = false; $('#sheet .panel').scrollTop = 0;
+  const L = () => (local[n] = local[n] || {});
+  const drawMain = () => {
+    const rows = [['سازمان', i.org], ['موضوع', i.subject], ['وضعیت CRM', i.status], ['ارجاع‌شده به', i.assignee], ['نسخه مرکز', i.version], ['TFS Sprint', i.sprint],
+    ['Patch Request', i.patchReq], ['Delivery Time', i.delivery], ['اولویت', i.priority], ['آخرین تغییر', fmtDate(i.modified)]].filter(r => r[1]);
+    $('#dlMain').innerHTML = rows.map(r => `<dt>${r[0]}</dt><dd>${esc(r[1])}</dd>`).join('');
+  };
+  drawMain();
+  const noWrite = !i.id || cfg.demo;
+  /* --- Assign --- */
+  $('#aSel').innerHTML = ASSIGN.map(([v, t]) => `<option value="${v}" ${(String(i.assigneeRaw) === String(v) || i.assignee === t) ? 'selected' : ''}>${t}</option>`).join('');
+  $('#aGo').onclick = async () => {
+    if (noWrite) return toast('این بخش فقط با اتصال به CRM کار می‌کند');
+    const v = +$('#aSel').value, t = ASSIGN.find(x => x[0] === v)[1];
+    if (String(i.assigneeRaw) === String(v)) return toast('همین مقدار فعلی است');
+    if (!await ask(`کیس ${n}: ارجاع از «${i.assignee || '—'}» به «${t}» تغییر کند؟`)) return;
+    try {
+      await write('PATCH', `${root()}(${i.id})`, { [cfg.fields.assignee]: v });
+      i.assignee = t; i.assigneeRaw = v; LS.set('cache', cache); LS.set('watch', watch); drawMain(); render(); toast('ارجاع تغییر کرد');
+    } catch (e) { toast('خطا: ' + e.message.slice(0, 90)); alert('تغییر ارجاع انجام نشد:\n' + e.message); }
+  };
+  /* --- Status Reason --- */
+  const closed = i.stateRaw !== undefined && i.stateRaw !== null && Number(i.stateRaw) !== 0;
+  $('#sSel').innerHTML = STATUS.map(([v, t]) => `<option value="${v}" ${(String(i.statusRaw) === String(v) || i.status === t) ? 'selected' : ''}>${t}</option>`).join('');
+  if (closed) { $('#sSel').disabled = true; $('#sGo').disabled = true; $('#sHint').textContent = 'این کیس بسته (حل‌شده یا لغوشده) است؛ تغییر وضعیت از اپ ممکن نیست.'; }
+  $('#sGo').onclick = async () => {
+    if (noWrite) return toast('این بخش فقط با اتصال به CRM کار می‌کند');
+    const v = +$('#sSel').value, t = STATUS.find(x => x[0] === v)[1];
+    if (String(i.statusRaw) === String(v)) return toast('همین مقدار فعلی است');
+    if (!await ask(`کیس ${n}: وضعیت از «${i.status || '—'}» به «${t}» تغییر کند؟`)) return;
+    try {
+      await write('PATCH', `${root()}(${i.id})`, { [cfg.fields.status]: v });
+      i.status = t; i.statusRaw = v; L().lastStatus = t; delete L().changed;
+      LS.set('cache', cache); LS.set('watch', watch); LS.set('local', local); drawMain(); render(); toast('وضعیت تغییر کرد');
+    } catch (e) { alert('تغییر وضعیت انجام نشد:\n' + e.message); }
+  };
+  /* --- CRM details / notes / posts --- */
+  const nm = x => x['_createdby_value' + FV] || '';
+  const drawNotes = async () => {
+    if (noWrite) { $('#notesBox').innerHTML = '<div class="hint">فقط با اتصال به CRM.</div>'; return; }
+    try {
+      const j = await odata(`${baseApi()}/annotations?$select=annotationid,subject,notetext,filename,createdon,_createdby_value&$filter=${encodeURIComponent('_objectid_value eq ' + i.id)}&$orderby=createdon desc&$top=50`);
+      $('#notesBox').innerHTML = (j.value || []).length ? j.value.map(a => `<div class="entry"><div class="meta">${esc(fmtDate(a.createdon))} ${esc(nm(a))}</div>${a.subject ? `<b>${esc(a.subject)}</b>` : ''}<div>${esc(a.notetext || '')}</div>${a.filename ? `<div class="hint">📎 ${esc(a.filename)}</div>` : ''}</div>`).join('') : '<div class="hint">یادداشتی ثبت نشده.</div>';
+    } catch (e) { $('#notesBox').innerHTML = `<div class="hint">خطا: ${esc(e.message)}</div>`; }
+  };
+  const drawPosts = async () => {
+    if (noWrite) { $('#postsBox').innerHTML = '<div class="hint">فقط با اتصال به CRM.</div>'; return; }
+    try {
+      const j = await odata(`${baseApi()}/posts?$select=postid,text,createdon,_createdby_value&$filter=${encodeURIComponent('_regardingobjectid_value eq ' + i.id)}&$orderby=createdon desc&$top=50`);
+      $('#postsBox').innerHTML = (j.value || []).length ? j.value.map(a => `<div class="entry"><div class="meta">${esc(fmtDate(a.createdon))} ${esc(nm(a))}</div><div>${esc(stripTags(a.text) || '(پست سیستمی)')}</div></div>`).join('') : '<div class="hint">پستی ثبت نشده.</div>';
+    } catch (e) { $('#postsBox').innerHTML = `<div class="hint">خطا: ${esc(e.message)}</div>`; }
+  };
+  const drawCrm = async () => {
+    if (noWrite) { $('#crmBox').innerHTML = '<div class="hint">جزئیات کامل فقط با اتصال به CRM.</div>'; return; }
+    try {
+      const rec = await odata(`${root()}(${i.id})`);
+      let h = '';
+      Object.keys(TEXTF).forEach(k => { if (rec[k]) h += `<div class="sect">${TEXTF[k]}</div><div class="note big">${esc(rec[k])}</div>`; });
+      const rows = Object.keys(INFOF).map(k => [INFOF[k], showv(rec, k)]).filter(r => r[1]);
+      if (rows.length) h += `<div class="sect">TFS و برنامه‌ریزی</div><dl>${rows.map(r => `<dt>${r[0]}</dt><dd>${esc(r[1])}</dd>`).join('')}</dl>`;
+      const all = Object.keys(rec).filter(k => !NOISE.test(k) && !k.endsWith(FV) && rec[k] !== null && rec[k] !== '').map(k => [k, showv(rec, k)]);
+      h += `<details><summary>همه فیلدهای CRM (${all.length})</summary><dl class="ltr">${all.map(r => `<dt>${esc(r[0])}</dt><dd>${esc(r[1])}</dd>`).join('')}</dl></details>`;
+      $('#crmBox').innerHTML = h;
+    } catch (e) { $('#crmBox').innerHTML = `<div class="hint">خطا در دریافت جزئیات: ${esc(e.message)}</div>`; }
+  };
+  drawCrm(); drawNotes(); drawPosts();
+  $('#nAdd').onclick = async () => {
+    const t = $('#nTxt').value.trim(); if (!t) return toast('متن یادداشت را بنویسید');
+    if (noWrite) return toast('فقط با اتصال به CRM');
+    if (!await ask(`این یادداشت روی کیس ${n} در CRM ثبت شود؟\n\n${t.slice(0, 200)}`)) return;
+    try {
+      await write('POST', `${baseApi()}/annotations`, { subject: t.slice(0, 60), notetext: t, 'objectid_incident@odata.bind': `/incidents(${i.id})` });
+      $('#nTxt').value = ''; toast('یادداشت ثبت شد'); drawNotes();
+    } catch (e) { alert('ثبت یادداشت انجام نشد:\n' + e.message); }
+  };
+  $('#pAdd').onclick = async () => {
+    const t = $('#pTxt').value.trim(); if (!t) return toast('متن پست را بنویسید');
+    if (noWrite) return toast('فقط با اتصال به CRM');
+    if (!await ask(`این پست روی تایم‌لاین کیس ${n} ثبت شود؟\n\n${t.slice(0, 200)}`)) return;
+    try {
+      await write('POST', `${baseApi()}/posts`, { text: t, source: 2, 'regardingobjectid_incident_post@odata.bind': `/incidents(${i.id})` });
+      $('#pTxt').value = ''; toast('پست ثبت شد'); drawPosts();
+    } catch (e) { alert('ثبت پست انجام نشد:\n' + e.message); }
+  };
+  /* --- personal tracking --- */
+  const save = () => { Object.assign(L(), { note: $('#fNote').value.trim(), patch: $('#fPatch').value, myStatus: $('#fMy').value.trim() }); LS.set('local', local); render(); };
+  $('#fNote').oninput = save; $('#fPatch').onchange = save; $('#fMy').oninput = save;
+  document.querySelectorAll('.sw').forEach(b => b.onclick = () => { L().color = b.dataset.c; LS.set('local', local); document.querySelectorAll('.sw').forEach(x => x.classList.toggle('on', x === b)); render(); });
+  const pinLabel = () => $('#bWatch').textContent = watch[n] ? '📌 برداشتن سنجاق' : '📌 سنجاق کردن';
+  pinLabel();
+  $('#bWatch').onclick = () => { if (watch[n]) delete watch[n]; else watch[n] = i; LS.set('watch', watch); pinLabel(); render(); toast(watch[n] ? 'سنجاق شد' : 'سنجاق برداشته شد'); };
+  $('#bClose').onclick = $('#bX').onclick = () => { $('#sheet').hidden = true; };
+  $('#bCopy').onclick = async () => {
+    const t = summary(i);
+    try { await navigator.clipboard.writeText(t); } catch (e) { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
+    toast('کپی شد');
+  };
+  const drawRem = () => {
+    const list = (L().reminders || []).slice().sort((a, b) => new Date(a.at) - new Date(b.at));
+    $('#remList').innerHTML = list.length ? list.map(r => `<div class="rem"><span>🔔 ${esc(fmtDate(r.at))} — ${esc(r.text)}${new Date(r.at) < Date.now() ? ' (گذشته)' : ''}</span><button data-id="${r.id}" aria-label="حذف">✕</button></div>`).join('') : '<div class="hint">یادآوری‌ای تنظیم نشده.</div>';
+    $('#remList').querySelectorAll('button').forEach(b => b.onclick = async () => {
+      const id = +b.dataset.id; const np = notif();
+      if (np) { try { await np.cancel({ notifications: [{ id }] }); } catch (e) { } }
+      L().reminders = (L().reminders || []).filter(r => r.id !== id); LS.set('local', local); drawRem(); render();
+    });
+  };
+  drawRem();
+  document.querySelectorAll('.quick button').forEach(b => b.onclick = () => {
+    const d = new Date(); const q = b.dataset.q;
+    if (q === '1h') d.setHours(d.getHours() + 1); else if (q === '3h') d.setHours(d.getHours() + 3);
+    else { d.setDate(d.getDate() + 1); d.setHours(q === 't9' ? 9 : 14, 0, 0, 0); }
+    $('#rAt').value = toLocalInput(d);
+  });
+  $('#rAdd').onclick = async () => {
+    const v = $('#rAt').value; if (!v) return toast('زمان یادآوری را انتخاب کنید');
+    const at = new Date(v); if (at <= Date.now()) return toast('زمان باید در آینده باشد');
+    const text = $('#rTxt').value.trim() || ('پیگیری کیس ' + n);
+    const rem = { id: Math.floor(Date.now() / 1000) % 2000000000, at: at.toISOString(), text };
+    const np = notif();
+    if (np) {
+      try {
+        const p = await np.requestPermissions();
+        if (p.display && p.display !== 'granted') toast('اجازه نمایش اعلان داده نشده؛ از تنظیمات گوشی فعالش کنید');
+        await np.schedule({ notifications: [{ id: rem.id, title: 'یادآوری کیس ' + n, body: text + (i.org ? ' — ' + i.org : ''), schedule: { at: rem.at, allowWhileIdle: true } }] });
+      } catch (e) { toast('خطا در تنظیم یادآوری: ' + String(e.message || e).slice(0, 60)); }
+    } else toast('اعلان فقط داخل اپ اندروید کار می‌کند');
+    (L().reminders = L().reminders || []).push(rem); LS.set('local', local);
+    $('#rAt').value = ''; $('#rTxt').value = ''; drawRem(); render(); toast('یادآوری ثبت شد');
+  };
+}
+
+/* ---------- view picker ---------- */
+async function listViews() {
+  const out = [];
+  for (const [set, key, type, kind] of [['savedqueries', 'savedqueryid', 'savedQuery', 'سیستمی'], ['userqueries', 'userqueryid', 'userQuery', 'شخصی']]) {
+    const base = `${baseApi()}/${set}?$select=${key},name&$orderby=name&$filter=`;
+    let j;
+    try { j = await odata(base + encodeURIComponent("returnedtypecode eq 'incident' and querytype eq 0")); }
+    catch (e) { try { j = await odata(base + encodeURIComponent("returnedtypecode eq 'incident'")); } catch (e2) { continue; } }
+    (j.value || []).forEach(v => out.push({ id: v[key], type, name: v.name, kind }));
+  }
+  return out;
+}
+async function openViews() {
+  $('#viewsBody').innerHTML = '<div class="row1"><h2>انتخاب ویو</h2><button class="icon x" id="vX" aria-label="بستن">✕</button></div><div class="hint">در حال دریافت فهرست ویوها…</div>';
+  $('#views').hidden = false; $('#vX').onclick = () => { $('#views').hidden = true; };
+  if (cfg.demo) { $('#viewsBody').innerHTML += '<div class="hint">حالت دمو: ویو ندارد.</div>'; return; }
+  let views;
+  try { views = await listViews(); } catch (e) { $('#viewsBody').innerHTML += `<div class="hint">خطا: ${esc(e.message)}</div>`; return; }
+  const recent = cfg.recent || [];
+  views.sort((a, b) => (recent.indexOf(a.name) < 0 ? 99 : recent.indexOf(a.name)) - (recent.indexOf(b.name) < 0 ? 99 : recent.indexOf(b.name)) || a.name.localeCompare(b.name, 'fa'));
+  $('#viewsBody').innerHTML = `<div class="row1"><h2>انتخاب ویو (${views.length})</h2><button class="icon x" id="vX" aria-label="بستن">✕</button></div>
+    <input id="vQ" placeholder="جستجو در نام ویوها، مثلاً All Cases"><div id="vList"></div>`;
+  $('#vX').onclick = () => { $('#views').hidden = true; };
+  const draw = () => {
+    const q = $('#vQ').value.trim().toLowerCase();
+    $('#vList').innerHTML = views.filter(v => v.name.toLowerCase().includes(q)).map((v, k) => `<button class="vrow ${cfg.source === 'view' && v.name === cfg.viewName ? 'on' : ''}" data-k="${views.indexOf(v)}"><span>${esc(v.name)}</span><small>${v.kind}</small></button>`).join('') || '<div class="hint">ویویی پیدا نشد.</div>';
+    $('#vList').querySelectorAll('.vrow').forEach(b => b.onclick = () => {
+      const v = views[+b.dataset.k];
+      cfg.source = 'view'; cfg.viewName = v.name; cfg._view = { id: v.id, type: v.type, name: v.name, q: v.name };
+      cfg.recent = [v.name, ...(cfg.recent || []).filter(x => x !== v.name)].slice(0, 6);
+      LS.set('cfg2', cfg);
+      cache = { at: null, items: [], view: v.name }; state.assignee = ''; state.status = '';
+      $('#views').hidden = true; render(); sync(true);
+    });
+  };
+  $('#vQ').oninput = draw; draw();
+}
+
+/* ---------- settings ---------- */
+function openSettings() {
+  const f = cfg.fields, v = (id, x) => `id="${id}" value="${esc(x)}"`;
+  $('#settingsBody').innerHTML = `<h2>تنظیمات اتصال به CRM</h2>
+    <label><input type="checkbox" id="sDemo" ${cfg.demo ? 'checked' : ''} style="width:auto"> حالت دمو (داده نمونه، بدون اتصال)</label>
+    <label>آدرس CRM</label><input dir="ltr" ${v('sBase', cfg.baseUrl)} placeholder="https://crm.example.ir">
+    <div class="grid2"><div><label>مسیر API</label><input dir="ltr" ${v('sApi', cfg.apiPath)}></div>
+    <div><label>نام Entity Set</label><input dir="ltr" ${v('sEnt', cfg.entitySet)}></div></div>
+    <label>نوع احراز هویت</label>
+    <select id="sAuth"><option value="webview" ${cfg.authType === 'webview' ? 'selected' : ''}>ورود ویندوزی (NTLM) — پیشنهادی</option><option value="basic" ${cfg.authType === 'basic' ? 'selected' : ''}>نام کاربری و رمز (Basic)</option><option value="bearer" ${cfg.authType === 'bearer' ? 'selected' : ''}>توکن (Bearer)</option><option value="none" ${cfg.authType === 'none' ? 'selected' : ''}>بدون احراز هویت</option></select>
+    <div class="grid2"><div><label>نام کاربری</label><input dir="ltr" ${v('sUser', cfg.user)}></div>
+    <div><label>رمز عبور</label><input dir="ltr" type="password" ${v('sPass', cfg.pass)}></div></div>
+    <label>توکن</label><input dir="ltr" ${v('sTok', cfg.token)}>
+    <div class="hint">اطلاعات ورود فقط روی همین گوشی ذخیره می‌شود.</div>
+    <label><input type="checkbox" id="sSsl" ${cfg.allowBadSsl ? 'checked' : ''} style="width:auto"> پذیرفتن گواهی SSL ناقص (فقط برای همین آدرس CRM)</label>
+    <div class="hint">فقط اگر خطای «SSL certificate error» می‌گیرید روشن کنید.</div>
+    <div class="sect">منبع کیس‌ها</div>
+    <label>روش دریافت</label>
+    <select id="sSrc"><option value="view" ${cfg.source === 'view' ? 'selected' : ''}>از روی ویوی CRM (پیشنهادی)</option><option value="filter" ${cfg.source === 'filter' ? 'selected' : ''}>با فیلتر OData</option></select>
+    <label>نام ویو</label><input ${v('sView', cfg.viewName)}>
+    <label>فیلتر OData (فقط برای روش فیلتر)</label><input dir="ltr" ${v('sFilter', cfg.filter)}>
+    <div class="sect">اضطراری بودن</div>
+    <div class="grid2"><div><label>فیلد Priority</label><input dir="ltr" ${v('sPF', cfg.priorityField)}></div>
+    <div><label>برچسب فارسی مقدار</label><input ${v('sPL', cfg.priorityLabel)}></div></div>
+    <label>مقدار عددی Priority (اختیاری؛ اگر پر شود فیلتر در سرور انجام می‌شود)</label><input dir="ltr" ${v('sPV', cfg.priorityValue)}>
+    <div class="sect">نگاشت فیلدها (نام فنی فیلد در CRM)</div>
+    ${Object.keys(FIELD_LABELS).map(k => `<label>${FIELD_LABELS[k]}</label><input dir="ltr" data-f="${k}" value="${esc(f[k])}">`).join('')}
+    <label><input type="checkbox" id="sNumText" ${cfg.numberIsText ? 'checked' : ''} style="width:auto"> شماره کیس در CRM از نوع متنی است</label>
+    <div class="btns"><button class="btn" id="sSave">ذخیره و بروزرسانی</button><button class="btn sec" id="sTest">تست اتصال و نمایش نمونه داده</button><button class="btn sec" id="sClose">بستن</button></div>
+    <pre id="sOut" hidden></pre>`;
+  $('#settings').hidden = false;
+  const read = () => {
+    cfg.demo = $('#sDemo').checked; cfg.baseUrl = $('#sBase').value.trim(); cfg.apiPath = $('#sApi').value.trim() || DEFAULT_CFG.apiPath;
+    cfg.entitySet = $('#sEnt').value.trim() || 'incidents'; cfg.authType = $('#sAuth').value; cfg.user = $('#sUser').value; cfg.pass = $('#sPass').value;
+    cfg.token = $('#sTok').value.trim(); cfg.priorityField = $('#sPF').value.trim(); cfg.priorityLabel = $('#sPL').value.trim();
+    cfg.priorityValue = $('#sPV').value.trim(); cfg.filter = $('#sFilter').value.trim(); cfg.source = $('#sSrc').value; cfg.viewName = $('#sView').value.trim(); cfg._view = null; cfg.numberIsText = $('#sNumText').checked; cfg.allowBadSsl = $('#sSsl').checked;
+    document.querySelectorAll('[data-f]').forEach(e => cfg.fields[e.dataset.f] = e.value.trim());
+    LS.set('cfg2', cfg);
+  };
+  $('#sClose').onclick = () => { $('#settings').hidden = true; };
+  $('#sSave').onclick = () => { read(); $('#settings').hidden = true; sync(true); };
+  $('#sTest').onclick = async () => {
+    read(); const out = $('#sOut'); out.hidden = false; out.textContent = '... در حال اتصال';
+    try {
+      const j = await odata(`${root()}?$top=2`);
+      const rec = (j.value || [])[0];
+      let vtxt = '';
+      if (cfg.source === 'view') { try { const vw = await findView(cfg.viewName); vtxt = '\nویو پیدا شد ✓ ' + vw.name + ' (' + vw.type + ')\n'; } catch (e) { vtxt = '\n' + e.message + '\n'; } }
+      out.textContent = (rec ? 'اتصال موفق ✓' : 'اتصال موفق ✓ ولی رکوردی برنگشت.') + vtxt + (rec ? '\nفیلدهای یک رکورد نمونه (برای نگاشت):\n\n' + JSON.stringify(rec, null, 1) : '');
+    } catch (e) { out.textContent = 'خطا: ' + e.message; }
+  };
+}
+
+/* ---------- events ---------- */
+$('#btnSync').onclick = () => sync(true);
+$('#btnSettings').onclick = openSettings;
+$('#btnView').onclick = openViews;
+$('#views').addEventListener('click', e => { if (e.target.id === 'views') $('#views').hidden = true; });
+$('#q').oninput = e => { state.q = e.target.value; state.lookup = null; render(); };
+$('#tabs').onclick = e => { const b = e.target.closest('button'); if (!b) return; state.tab = b.dataset.tab; state.status = ''; state.assignee = ''; render(); };
+$('#fAssign').onchange = e => { state.assignee = e.target.value; render(); };
+$('#fStatus').onchange = e => { state.status = e.target.value; render(); };
+$('#fSort').onchange = e => { state.sort = e.target.value; render(); };
+$('#fUrgent').onclick = () => { state.urgentOnly = !state.urgentOnly; render(); };
+$('#list').onclick = async e => {
+  if (e.target.id === 'btnLookup') {
+    const n = toEn(state.q).trim(); toast('در حال جستجو...');
+    try {
+      const r = await fetchByNumber(n);
+      if (!r.length) return toast('کیسی با این شماره پیدا نشد');
+      state.lookup = r; openSheet(r[0].number);
+    } catch (err) { toast('خطا: ' + err.message.slice(0, 80)); }
+    return;
+  }
+  const c = e.target.closest('.card[data-n]'); if (c) openSheet(c.dataset.n);
+};
+['sheet', 'settings'].forEach(id => $('#' + id).addEventListener('click', e => { if (e.target.id === id) $('#' + id).hidden = true; }));
+
+render();
+if (!cfg.demo && !cfg.user) { openSettings(); } else sync(false);
