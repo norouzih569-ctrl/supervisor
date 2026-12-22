@@ -1,0 +1,7 @@
+{
+  "appId": "ir.baridsoft.urgentcases",
+  "appName": "اضطراری‌ها",
+  "webDir": "www",
+  "server": { "androidScheme": "https", "cleartext": true },
+  "plugins": { "CapacitorHttp": { "enabled": true } }
+}
