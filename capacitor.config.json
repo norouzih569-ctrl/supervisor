@@ -1,0 +1,7 @@
+{
+  "appId": "ir.baridsoft.urgentcases",
+  "appName": "CRM برید",
+  "webDir": "www",
+  "server": { "androidScheme": "https", "cleartext": true },
+  "plugins": { "CapacitorHttp": { "enabled": true } }
+}
