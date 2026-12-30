@@ -1,0 +1,3 @@
+html{background:var(--surface2,#e9e6e1) !important}
+html body{max-width:920px !important;margin-left:auto !important;margin-right:auto !important;min-height:100vh;box-shadow:0 0 0 1px rgba(0,0,0,.06),0 10px 40px rgba(0,0,0,.08)}
+.panel{max-width:760px !important;margin-left:auto !important;margin-right:auto !important}

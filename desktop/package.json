@@ -1,0 +1,24 @@
+{
+  "name": "barid-crm-desktop",
+  "version": "1.0.0",
+  "description": "CRM برید — نسخه ویندوز (پرتابل)",
+  "author": "Barid",
+  "main": "main.js",
+  "scripts": {
+    "prep": "node prep.js",
+    "start": "npm run prep && electron .",
+    "dist": "npm run prep && electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "ir.baridsoft.crmdesktop",
+    "productName": "BaridCRM",
+    "files": ["main.js", "preload.js", "desktop.css", "icon.png", "www/**/*"],
+    "directories": { "output": "dist" },
+    "win": { "target": ["portable"], "icon": "icon.png" },
+    "portable": { "artifactName": "BaridCRM-portable.exe" }
+  }
+}
